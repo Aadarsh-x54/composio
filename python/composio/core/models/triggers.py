@@ -1259,6 +1259,12 @@ class _SubcriptionBuilder(WithLogger):
             raise
 
 
+def _invalid_utf8_payload_error() -> exceptions.WebhookPayloadError:
+    return exceptions.WebhookPayloadError(
+        "Failed to parse webhook payload: the body is not valid UTF-8"
+    )
+
+
 class _WebhookParser:
     """Shared local parsing and verification of trigger webhook payloads."""
 
@@ -1310,13 +1316,22 @@ class _WebhookParser:
             headers if headers is not None else getattr(request, "headers", None)
         )
 
-        payload = body_to_str(raw_body)
+        # A body that is not UTF-8 is reported as a WebhookPayloadError, as
+        # ``sessions.webhooks.parse()`` does, never as a bare UnicodeDecodeError.
+        # When verifying, the signature is checked over the raw bytes first, so a
+        # forged body still fails verification.
+        try:
+            payload: t.Optional[str] = body_to_str(raw_body)
+        except UnicodeDecodeError:
+            payload = None
 
         # Distinguish "caller omitted verify_secret" (explicit opt-out) from
         # "caller passed verify_secret but it resolved to empty" (almost always
         # an unset COMPOSIO_WEBHOOK_SECRET). The latter must fail loudly rather
         # than silently skip verification and accept forged events.
         if isinstance(verify_secret, Omit):
+            if payload is None:
+                raise _invalid_utf8_payload_error()
             version, raw_payload, normalized_payload = self._parse_webhook_payload(
                 payload
             )
@@ -1356,6 +1371,18 @@ class _WebhookParser:
                 "webhook-signature) are forwarded to triggers.parse(). "
                 "To parse without verifying, omit `verify_secret`."
             )
+
+        if payload is None:
+            if tolerance > 0:
+                validate_webhook_timestamp(t.cast(str, timestamp), tolerance)
+            verify_webhook_signature(
+                webhook_id=t.cast(str, webhook_id),
+                webhook_timestamp=t.cast(str, timestamp),
+                payload=bytes(t.cast(bytes, raw_body)),
+                signature=t.cast(str, signature),
+                secret=verify_secret,
+            )
+            raise _invalid_utf8_payload_error()
 
         return self.verify_webhook(
             id=t.cast(str, webhook_id),

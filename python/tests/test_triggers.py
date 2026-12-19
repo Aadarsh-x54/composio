@@ -1524,6 +1524,68 @@ class TestParseWebhook:
 
         assert "missing signature header" in str(exc_info.value)
 
+    # A body that is not valid UTF-8 (here a Latin-1 "é").
+    INVALID_UTF8_BODY = b'{"type": "composio.trigger.message", "note": "caf\xe9"}'
+
+    def sign_bytes(
+        self, webhook_id: str, timestamp: str, payload: bytes, secret: str
+    ) -> str:
+        """Sign the exact body bytes, as the platform does."""
+        signature_bytes = hmac.new(
+            key=secret.encode("utf-8"),
+            msg=f"{webhook_id}.{timestamp}.".encode("utf-8") + payload,
+            digestmod=hashlib.sha256,
+        ).digest()
+        return f"v1,{base64.b64encode(signature_bytes).decode('utf-8')}"
+
+    def test_parse_invalid_utf8_body_without_verify_raises_payload_error(
+        self, triggers
+    ):
+        """A body that is not UTF-8 raises WebhookPayloadError, not UnicodeDecodeError."""
+        with pytest.raises(exceptions.WebhookPayloadError, match="UTF-8"):
+            triggers.parse(body=self.INVALID_UTF8_BODY, headers={})
+
+    def test_parse_invalid_utf8_body_with_valid_signature_raises_payload_error(
+        self, triggers, test_secret, test_webhook_id, test_timestamp
+    ):
+        """A correctly signed body that is not UTF-8 is verified, then rejected as a payload error."""
+        signature = self.sign_bytes(
+            test_webhook_id, test_timestamp, self.INVALID_UTF8_BODY, test_secret
+        )
+
+        with pytest.raises(exceptions.WebhookPayloadError, match="UTF-8"):
+            triggers.parse(
+                body=self.INVALID_UTF8_BODY,
+                headers={
+                    "webhook-id": test_webhook_id,
+                    "webhook-timestamp": test_timestamp,
+                    "webhook-signature": signature,
+                },
+                verify_secret=test_secret,
+            )
+
+    def test_async_parse_invalid_utf8_body_raises_payload_error(self):
+        """AsyncComposio's triggers.parse() shares the parser and raises the same error."""
+        from composio.core.models._async_resources.triggers import AsyncTriggers
+
+        with pytest.raises(exceptions.WebhookPayloadError, match="UTF-8"):
+            AsyncTriggers(Mock()).parse(body=self.INVALID_UTF8_BODY, headers={})
+
+    def test_parse_invalid_utf8_body_with_bad_signature_raises_signature_error(
+        self, triggers, test_secret, test_webhook_id, test_timestamp
+    ):
+        """The signature is checked first, so a forged body that is not UTF-8 fails verification."""
+        with pytest.raises(exceptions.WebhookSignatureVerificationError):
+            triggers.parse(
+                body=self.INVALID_UTF8_BODY,
+                headers={
+                    "webhook-id": test_webhook_id,
+                    "webhook-timestamp": test_timestamp,
+                    "webhook-signature": "v1,not-a-valid-signature",
+                },
+                verify_secret=test_secret,
+            )
+
 
 class TestTriggerSubscriptionParsing:
     """Tests for realtime (Pusher) payload parsing in TriggerSubscription."""
